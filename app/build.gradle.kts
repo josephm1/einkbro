@@ -68,8 +68,8 @@ android {
         // reaching BrowserActivity.onKeyDown -> KeyHandler; the manifest opts out
         // via enableOnBackInvokedCallback=false.
         targetSdk = 36
-        versionCode = 16_07_01
-        versionName = "16.7.1"
+        versionCode = 16_08_00
+        versionName = "16.8.0"
 
         // Google Drive backup sync: an "installed app" OAuth client (not a secret;
         // PKCE, no client secret) with the reversed-client-id custom-scheme redirect.
@@ -305,7 +305,7 @@ dependencies {
     // compose
     // Compose Material Design
     implementation(libs.compose.material)
-    implementation(libs.compose.material.icons.extended)
+    implementation(libs.compose.material.icons.core)
 
     // Tooling support (Previews, etc.)
     debugImplementation(libs.compose.ui.tooling)
@@ -313,8 +313,6 @@ dependencies {
 
     // UI Tests
     androidTestImplementation(libs.compose.ui.test.junit4)
-
-    implementation(libs.accompanist.drawablepainter)
 
     // reorder lazylist
     implementation(libs.reorderable)

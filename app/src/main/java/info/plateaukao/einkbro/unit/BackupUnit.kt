@@ -109,7 +109,17 @@ class BackupUnit(
         outputStream: java.io.OutputStream,
         categories: Set<BackupCategory>,
     ) {
-        val zos = ZipOutputStream(outputStream)
+        outputStream.use { out ->
+            ZipOutputStream(out).use { zos ->
+                writeBackupZipEntries(zos, categories)
+            }
+        }
+    }
+
+    private suspend fun writeBackupZipEntries(
+        zos: ZipOutputStream,
+        categories: Set<BackupCategory>,
+    ) {
 
         // Write manifest
         val manifest = JSONObject().apply {
@@ -284,9 +294,6 @@ class BackupUnit(
                 w.endArray()
             }
         }
-
-        zos.close()
-        outputStream.close()
     }
 
     /**
@@ -490,8 +497,12 @@ class BackupUnit(
                 zipEntry.name.startsWith("shared_prefs/")
                         && BackupCategory.ALL_PREFERENCES in categories -> {
                     val fileName = zipEntry.name.removePrefix("shared_prefs/")
-                    val file = File(sharedPrefsDir, remapPrefsFileName(fileName))
-                    writeStreamToFile(zis, file)
+                    if (!zipEntry.isDirectory && fileName.isNotEmpty()) {
+                        val file = resolveSafeChild(sharedPrefsDir, remapPrefsFileName(fileName))
+                        if (file != null) {
+                            writeStreamToFile(zis, file)
+                        }
+                    }
                 }
 
                 zipEntry.name == GPT_SETTINGS_FILE
@@ -583,19 +594,23 @@ class BackupUnit(
             bookmarkManager.database.close()
 
             val fis = context.contentResolver.openInputStream(uri) ?: return false
-            val zis = ZipInputStream(fis)
-
-            var zipEntry = zis.nextEntry
-            while (zipEntry != null) {
-                val file = if (zipEntry.name.endsWith(".db") ||
-                    zipEntry.name.contains("einkbro_db")
-                ) File(databasesDir, zipEntry.name)
-                else File(sharedPrefsDir, remapPrefsFileName(zipEntry.name))
-                writeStreamToFile(zis, file)
-                zipEntry = zis.nextEntry
+            fis.use { input ->
+                ZipInputStream(input).use { zis ->
+                    var zipEntry = zis.nextEntry
+                    while (zipEntry != null) {
+                        if (!zipEntry.isDirectory) {
+                            val file = if (zipEntry.name.endsWith(".db") ||
+                                zipEntry.name.contains("einkbro_db")
+                            ) resolveSafeChild(databasesDir, zipEntry.name)
+                            else resolveSafeChild(sharedPrefsDir, remapPrefsFileName(zipEntry.name))
+                            if (file != null) {
+                                writeStreamToFile(zis, file)
+                            }
+                        }
+                        zipEntry = zis.nextEntry
+                    }
+                }
             }
-            zis.close()
-            fis.close()
             return true
         } catch (e: IOException) {
             e.printStackTrace()
@@ -933,11 +948,11 @@ class BackupUnit(
     }
 
     private fun writeFileToZip(zos: ZipOutputStream, file: File, entryName: String) {
-        val fis = FileInputStream(file)
-        zos.putNextEntry(ZipEntry(entryName))
-        fis.copyTo(zos)
-        zos.closeEntry()
-        fis.close()
+        FileInputStream(file).use { fis ->
+            zos.putNextEntry(ZipEntry(entryName))
+            fis.copyTo(zos)
+            zos.closeEntry()
+        }
     }
 
     private fun writeDirectoryToZip(zos: ZipOutputStream, dir: File, zipPrefix: String) {
@@ -967,9 +982,9 @@ class BackupUnit(
 
     private fun writeStreamToFile(zis: ZipInputStream, file: File) {
         file.parentFile?.mkdirs()
-        val fos = FileOutputStream(file)
-        zis.copyTo(fos)
-        fos.close()
+        FileOutputStream(file).use { fos ->
+            zis.copyTo(fos)
+        }
     }
 
     fun importBookmarks(uri: Uri) {
@@ -1203,6 +1218,18 @@ class BackupUnit(
 
 
     companion object {
+        /**
+         * Resolves [relativeName] inside [baseDir] and returns null if the resulting
+         * canonical path escapes [baseDir] (Zip Slip / path traversal protection).
+         */
+        internal fun resolveSafeChild(baseDir: File, relativeName: String): File? {
+            if (relativeName.isBlank()) return null
+            val baseCanonical = baseDir.canonicalFile
+            val targetCanonical = File(baseCanonical, relativeName).canonicalFile
+            val basePrefix = baseCanonical.path + File.separator
+            return if (targetCanonical.path.startsWith(basePrefix)) targetCanonical else null
+        }
+
         private const val MANIFEST_FILE = "_manifest.json"
         private const val GPT_SETTINGS_FILE = "gpt_settings.json"
         private const val BOOKMARKS_FILE = "bookmarks.json"

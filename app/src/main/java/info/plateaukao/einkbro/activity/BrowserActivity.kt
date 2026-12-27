@@ -185,7 +185,11 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         get() = browserState.fabImageViewController
         set(value) { browserState.fabImageViewController = value }
 
-    private val keyHandler: KeyHandler by lazy { KeyHandler(this, ebWebView, config) }
+    private val keyHandlerLazy = lazy { KeyHandler(this, ebWebView, config) }
+    private val keyHandler: KeyHandler by keyHandlerLazy
+    private var downloadReceiverRegistered = false
+    private val adBlockCheckRunnable = Runnable { checkAdBlockerList() }
+    private val menuPrewarmRunnable = Runnable { MenuDialogFragment.prewarm(this) }
     private val dialogManager: DialogManager by lazy { DialogManager(this) }
     private val gestureHandler: GestureHandler by lazy { GestureHandler { dispatch(it) } }
     private val toolbarActionHandler: ToolbarActionHandler by lazy { ToolbarActionHandler(this) { dispatch(it) } }
@@ -517,6 +521,7 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         is BrowserAction.ShowFontBoldnessDialog -> showFontBoldnessDialog()
         is BrowserAction.ShowReaderSettingsDialog -> displayConfigDelegate.showReaderSettingsDialog()
         is BrowserAction.InvertColors -> invertColors()
+        is BrowserAction.ShowInvertColorDialog -> displayConfigDelegate.showInvertColorDialog()
         is BrowserAction.ShowOverview -> showOverview()
         is BrowserAction.ToggleFullscreen -> toggleFullscreen()
         is BrowserAction.ToggleSplitScreen -> toggleSplitScreen(action.url)
@@ -938,10 +943,10 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestNotificationPermission()
         } else {
-            binding.root.postDelayed({ checkAdBlockerList() }, 1000)
+            binding.root.postDelayed(adBlockCheckRunnable, 1000)
         }
 
-        binding.root.postDelayed({ MenuDialogFragment.prewarm(this) }, 1500)
+        binding.root.postDelayed(menuPrewarmRunnable, 1500)
     }
 
     private fun initDownloadReceiver() {
@@ -956,15 +961,20 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
             IntentFilter(ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_EXPORTED
         )
+        downloadReceiverRegistered = true
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == ACTION_READ_ALOUD) {
+            tabManager.recoverDeferredCurrentTab()
+        }
         dispatchIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        val recoveredCrashedTab = tabManager.recoverDeferredCurrentTab() != null
         displayConfigDelegate.onResume()
         if (config.restartChanged) { config.restartChanged = false; dialogManager.showRestartConfirmDialog() }
         statusbarViewController.refresh()
@@ -974,7 +984,7 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         if (config.display.customFontChanged && (config.display.fontType == FontType.CUSTOM || config.display.readerFontType == FontType.CUSTOM)) {
             // The custom font URL is versioned by font file, so a style update is
             // enough to fetch the new font; no reload needed.
-            ebWebView.updateCssStyle()
+            withLiveWebView { it.updateCssStyle() }
             config.display.customFontChanged = false
         }
         // Always resume: pauseTimers() is process-global, and an unbalanced pause
@@ -983,8 +993,12 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         if (browserState.isWebViewInitialized) ebWebView.resumeTimers()
         if (pendingSiteSettingsReload) {
             pendingSiteSettingsReload = false
-            ebWebView.initPreferences()
-            ebWebView.reload()
+            if (!recoveredCrashedTab) {
+                withLiveWebView {
+                    it.initPreferences()
+                    it.reload()
+                }
+            }
         }
         pendingStartPageBackgroundUri?.let { uri ->
             pendingStartPageBackgroundUri = null
@@ -993,7 +1007,9 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
                 withContext(Dispatchers.Main) {
                     if (!saved) {
                         EBToast.show(this@BrowserActivity, R.string.toast_error)
-                    } else if (ebWebView.url?.startsWith(Constants.START_PAGE_URL) == true) {
+                    } else if (browserState.isWebViewInitialized &&
+                        ebWebView.url?.startsWith(Constants.START_PAGE_URL) == true
+                    ) {
                         BookmarkRenderer.loadStartPage(ebWebView)
                     }
                 }
@@ -1017,15 +1033,21 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
     }
 
     override fun onDestroy() {
+        binding.root.removeCallbacks(adBlockCheckRunnable)
+        binding.root.removeCallbacks(menuPrewarmRunnable)
         ttsViewModel.reset()
         tabManager.updateSavedAlbumInfo()
+        tabManager.destroyPreloadedWebView()
         if (config.clearWhenQuit && shouldRunClearService) startService(Intent(this, ClearService::class.java))
         browserContainer.clear()
         if (isTwoPaneControllerInitialized()) twoPaneController.destroy()
-        unregisterReceiver(downloadReceiver)
+        if (downloadReceiverRegistered) {
+            runCatching { unregisterReceiver(downloadReceiver) }
+            downloadReceiverRegistered = false
+        }
         config.unregisterOnSharedPreferenceChangeListener(preferenceChangeListener)
         chromeSetupDelegate.dispose()
-        keyHandler.dispose()
+        if (keyHandlerLazy.isInitialized()) keyHandler.dispose()
         super.onDestroy()
     }
 
@@ -1153,6 +1175,10 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
         requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    private inline fun withLiveWebView(block: (EBWebView) -> Unit) {
+        if (browserState.isWebViewInitialized) block(ebWebView)
+    }
+
     private val preferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             UiConfig.K_HIDE_STATUSBAR -> { if (config.ui.hideStatusbar) fullscreenDelegate.hideStatusBar() else fullscreenDelegate.showStatusBar() }
@@ -1162,6 +1188,7 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
                 statusbarViewController.refresh()
                 if (!binding.appBar.isVisible && config.ui.statusbarEnabled) statusbarViewController.show()
                 else statusbarViewController.hide()
+                chromeSetupDelegate.updateTopInsetForPage()
             }
             UiConfig.K_TOOLBAR_ICONS_FOR_LARGE, UiConfig.K_TOOLBAR_ICONS -> composeToolbarViewController.updateIcons()
             TabConfig.K_SHOW_TAB_BAR -> {
@@ -1170,27 +1197,29 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
                 // toggling the setting has to re-run the constraints that show it and
                 // push the content down.
                 ViewUnit.updateAppbarPosition(binding)
+                chromeSetupDelegate.updateTopInsetForPage()
             }
             TabConfig.K_SIDE_TAB_BAR_ON_TOP -> {
                 composeToolbarViewController.updateIcons()
                 ViewUnit.updateAppbarPosition(binding)
+                chromeSetupDelegate.updateTopInsetForPage()
             }
-            DisplayConfig.K_FONT_TYPE -> ebWebView.updateCssStyle()
-            DisplayConfig.K_READER_FONT_TYPE -> ebWebView.updateCssStyle()
-            DisplayConfig.K_FONT_SIZE -> ebWebView.settings.textZoom = config.display.fontSize
-            DisplayConfig.K_READER_FONT_SIZE -> { if (ebWebView.shouldUseReaderFont()) ebWebView.settings.textZoom = config.display.readerFontSize }
-            DisplayConfig.K_BOLD_FONT -> { composeToolbarViewController.updateIcons(); ebWebView.updateCssStyle() }
-            DisplayConfig.K_BLACK_FONT -> { composeToolbarViewController.updateIcons(); ebWebView.updateCssStyle() }
-            DisplayConfig.K_ENABLE_IMAGE_ADJUSTMENT -> ebWebView.reload()
-            DisplayConfig.K_CUSTOM_FONT -> { if (config.display.fontType == FontType.CUSTOM) ebWebView.updateCssStyle() }
-            DisplayConfig.K_READER_CUSTOM_FONT -> { if (config.display.readerFontType == FontType.CUSTOM && ebWebView.shouldUseReaderFont()) ebWebView.updateCssStyle() }
+            DisplayConfig.K_FONT_TYPE -> withLiveWebView { it.updateCssStyle() }
+            DisplayConfig.K_READER_FONT_TYPE -> withLiveWebView { it.updateCssStyle() }
+            DisplayConfig.K_FONT_SIZE -> withLiveWebView { it.settings.textZoom = config.display.fontSize }
+            DisplayConfig.K_READER_FONT_SIZE -> withLiveWebView { if (it.shouldUseReaderFont()) it.settings.textZoom = config.display.readerFontSize }
+            DisplayConfig.K_BOLD_FONT -> { composeToolbarViewController.updateIcons(); withLiveWebView { it.updateCssStyle() } }
+            DisplayConfig.K_BLACK_FONT -> { composeToolbarViewController.updateIcons(); withLiveWebView { it.updateCssStyle() } }
+            DisplayConfig.K_ENABLE_IMAGE_ADJUSTMENT -> withLiveWebView { it.reload() }
+            DisplayConfig.K_CUSTOM_FONT -> { if (config.display.fontType == FontType.CUSTOM) withLiveWebView { it.updateCssStyle() } }
+            DisplayConfig.K_READER_CUSTOM_FONT -> { if (config.display.readerFontType == FontType.CUSTOM) withLiveWebView { if (it.shouldUseReaderFont()) it.updateCssStyle() } }
             ConfigManager.K_IS_INCOGNITO_MODE -> {
-                ebWebView.incognito = config.isIncognitoMode
+                withLiveWebView { it.incognito = config.isIncognitoMode }
                 composeToolbarViewController.updateIcons()
                 EBToast.showShort(this, "Incognito mode is " + if (config.isIncognitoMode) "enabled." else "disabled.")
             }
             UiConfig.K_KEEP_AWAKE -> { if (config.ui.keepAwake) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-            BrowserConfig.K_DESKTOP -> { ebWebView.updateUserAgentString(); ebWebView.reload(); composeToolbarViewController.updateIcons() }
+            BrowserConfig.K_DESKTOP -> { withLiveWebView { it.updateUserAgentString(); it.reload() }; composeToolbarViewController.updateIcons() }
             DisplayConfig.K_DARK_MODE -> {
                 UiThemeState.darkMode.value = config.display.darkMode
                 config.restartChanged = true
@@ -1198,10 +1227,14 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
             DisplayConfig.K_UI_THEME -> {
                 UiThemeState.current.value = config.display.uiTheme
                 SplashThemer.apply(this)
+                chromeSetupDelegate.updateTopInsetForPage()
             }
             DisplayConfig.K_UI_BORDER -> UiThemeState.uiBorder.value = config.display.uiBorder
             DisplayConfig.K_UI_FILL -> UiThemeState.uiFill.value = config.display.uiFill
-            DisplayConfig.K_UI_THEME_INVERTED -> UiThemeState.inverted.value = config.display.uiThemeInverted
+            DisplayConfig.K_UI_THEME_INVERTED -> {
+                UiThemeState.inverted.value = config.display.uiThemeInverted
+                chromeSetupDelegate.updateTopInsetForPage()
+            }
             DisplayConfig.K_GRADIENT_ANGLE ->
                 UiThemeState.gradientAngle.value = config.display.gradientAngle
             DisplayConfig.K_GRADIENT_LEVEL -> UiThemeState.gradientLevel.value = config.display.gradientLevel
@@ -1209,13 +1242,14 @@ open class BrowserActivity : FragmentActivity(), BrowserController {
                 UiThemeState.customColor.value =
                     androidx.compose.ui.graphics.Color(config.display.customThemeColor)
                 SplashThemer.apply(this)
+                chromeSetupDelegate.updateTopInsetForPage()
             }
-            UiConfig.K_TOOLBAR_TOP -> ViewUnit.updateAppbarPosition(binding)
-            UiConfig.K_TOOLBAR_POSITION -> { composeToolbarViewController.updateIcons(); ViewUnit.updateAppbarPosition(binding) }
+            UiConfig.K_TOOLBAR_TOP -> { ViewUnit.updateAppbarPosition(binding); chromeSetupDelegate.updateTopInsetForPage() }
+            UiConfig.K_TOOLBAR_POSITION -> { composeToolbarViewController.updateIcons(); ViewUnit.updateAppbarPosition(binding); chromeSetupDelegate.updateTopInsetForPage() }
             UiConfig.K_NAV_POSITION -> fabImageViewController.applyFabPosition()
             TtsConfig.K_TTS_SPEED_VALUE -> ttsViewModel.setSpeechRate(config.tts.ttsSpeedValue / 100f)
-            BrowserConfig.K_CUSTOM_USER_AGENT, BrowserConfig.K_ENABLE_CUSTOM_USER_AGENT -> { ebWebView.updateUserAgentString(); ebWebView.reload() }
-            BrowserConfig.K_ENABLE_VIDEO_AUTOPLAY -> { ebWebView.initPreferences(); ebWebView.reload() }
+            BrowserConfig.K_CUSTOM_USER_AGENT, BrowserConfig.K_ENABLE_CUSTOM_USER_AGENT -> withLiveWebView { it.updateUserAgentString(); it.reload() }
+            BrowserConfig.K_ENABLE_VIDEO_AUTOPLAY -> withLiveWebView { it.initPreferences(); it.reload() }
             BrowserConfig.K_ENABLE_PULL_TO_REFRESH -> { browserState.swipeRefreshLayout.isEnabled = config.browser.enablePullToRefresh }
             TouchConfig.K_ENABLE_TOUCH -> { composeToolbarViewController.updateIcons(); chromeSetupDelegate.touchController?.toggleTouchPageTurn(config.touch.enableTouchTurn) }
             TouchConfig.K_TOUCH_AREA_ACTION_SWITCH -> composeToolbarViewController.updateIcons()

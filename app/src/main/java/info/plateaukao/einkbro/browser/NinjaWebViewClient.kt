@@ -236,6 +236,7 @@ class EBWebViewClient(
         // layout already uses the right fonts; the onPageFinished call remains
         // as the idempotent re-assert (web-font @imports applied only after
         // layout used to force a full second layout and repaint).
+        url?.let { info.plateaukao.einkbro.unit.ViewUnit.invertColor(ebWebView, config.hasInvertedColor(it)) }
         ebWebView.updateCssStyle()
 
         // userscripts are page-scoped; reset the per-page menu registry only when the
@@ -244,6 +245,9 @@ class EBWebViewClient(
         // document now (see injectUserScripts) — clearing on every call would wipe the
         // menu commands those scripts already registered without re-registering them.
         url?.let { u ->
+            if (u != ChatWebInterface.CHAT_PAGE_URL) {
+                ebWebView.detachAiPage()
+            }
             if (u != lastUserScriptUrl) {
                 ebWebView.userScriptMenuCommands.clear()
                 // Invalidate the previous document's GM capability tokens; the new
@@ -252,6 +256,8 @@ class EBWebViewClient(
                 // End any in-place translation session too: its getTranslation token was
                 // minted for the previous document and must not carry over to this one.
                 ebWebView.endTranslationSession()
+                ebWebView.endBlobDownloadSession()
+                ebWebView.resetPageUserInteraction()
                 lastUserScriptUrl = u
             }
             injectUserScripts(u, info.plateaukao.einkbro.userscript.RunAt.DOCUMENT_START)
@@ -291,6 +297,11 @@ class EBWebViewClient(
                         if (reg[$scriptId]) return;
                         reg[$scriptId] = true;
                         var s = document.createElement('script');
+                        var existing = document.querySelector('script[nonce]');
+                        if (existing) {
+                            var nonce = existing.nonce || existing.getAttribute('nonce');
+                            if (nonce) s.nonce = nonce;
+                        }
                         s.textContent = decodeURIComponent(escape(atob('$b64')));
                         (document.head || document.documentElement).appendChild(s);
                         s.parentNode && s.parentNode.removeChild(s);
@@ -427,9 +438,13 @@ class EBWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        handleUri(view, request.url)
+        handleUri(view, request.url, request.isForMainFrame)
 
-    private fun handleUri(webView: WebView, uri: Uri): Boolean {
+    private fun handleUri(
+        webView: WebView,
+        uri: Uri,
+        isForMainFrame: Boolean = true,
+    ): Boolean {
         val url = uri.toString()
         Log.d("ebWebViewClient", "handleUri: $url")
 
@@ -485,8 +500,12 @@ class EBWebViewClient(
             return true
         }
 
+        if (isWebViewInternalUrl(url)) {
+            return false
+        }
+
         if (url.startsWith("http")) {
-            if (isUserScriptUrl(url)) {
+            if (isForMainFrame && isUserScriptUrl(url)) {
                 offerUserScriptInstall(url)
                 return true
             }
@@ -495,7 +514,7 @@ class EBWebViewClient(
             // Chromium reload the *current* page, racing the link navigation —
             // so take the navigation over instead: loadUrl applies the UA for
             // the target and then loads it.
-            if (ebWebView.desktopModeChanged(url)) {
+            if (isForMainFrame && ebWebView.desktopModeChanged(url)) {
                 ebWebView.loadUrl(url)
                 return true
             }
@@ -799,6 +818,15 @@ class EBWebViewClient(
         // (see WebViewConfigApplier.toggleCookieSupport).
         @Volatile
         internal var lastAcceptCookies: Boolean? = null
+
+        // Schemes that WebView must load natively (including inside subframes,
+        // e.g. sandboxed blob: iframes) rather than forwarding to ACTION_VIEW.
+        private val WEBVIEW_INTERNAL_SCHEMES = setOf("blob", "data", "about")
+
+        internal fun isWebViewInternalUrl(url: String): Boolean {
+            val scheme = url.substringBefore(':', missingDelimiterValue = "").lowercase()
+            return scheme in WEBVIEW_INTERNAL_SCHEMES
+        }
 
         private val ANALYTICS_DOMAINS = listOf(
             "google-analytics.com",

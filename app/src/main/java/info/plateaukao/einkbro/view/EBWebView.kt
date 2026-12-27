@@ -97,7 +97,7 @@ open class EBWebView(
     private val bookmarkManager: BookmarkManager by inject()
     private val javascript: Javascript by inject()
     private val cookie: Cookie by inject()
-    private val coroutineScope: CoroutineScope by inject()
+    protected val coroutineScope: CoroutineScope by inject()
     private val faviconFetcher: FaviconFetcher by inject()
     private val userScriptManager: info.plateaukao.einkbro.userscript.UserScriptManager by inject()
 
@@ -159,7 +159,9 @@ open class EBWebView(
             toggleCookieSupport(!value)
         }
 
-    private var isForeground = false
+    @Volatile
+    var isForeground = false
+        private set
 
     // Inner scrollable container state, updated via JsWebInterface callback.
     @Volatile
@@ -193,8 +195,37 @@ open class EBWebView(
     internal var ebookTouchTemporarilyDisabled = false
     private var mouseLongPressHandled = false
 
+    @Volatile
+    var lastUserTouchElapsedMs: Long = 0L
+        private set
+
+    @Volatile
+    var hasUserInteractionOnCurrentPage: Boolean = false
+        private set
+
+    /**
+     * Consumes a recent foreground user touch (within [maxAgeMs]) so a single tap
+     * can authorize at most one JS-initiated blob download.
+     */
+    fun consumeRecentUserTouch(maxAgeMs: Long = 5_000L): Boolean {
+        val last = lastUserTouchElapsedMs
+        if (!isForeground || last <= 0L) return false
+        if (SystemClock.elapsedRealtime() - last > maxAgeMs) return false
+        lastUserTouchElapsedMs = 0L
+        return true
+    }
+
+    fun resetPageUserInteraction() {
+        hasUserInteractionOnCurrentPage = false
+        lastUserTouchElapsedMs = 0L
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
+            lastUserTouchElapsedMs = SystemClock.elapsedRealtime()
+            hasUserInteractionOnCurrentPage = true
+        }
         // Chromium selects with a mouse without starting Android's touch ActionMode.
         // Keep native click/drag selection, and show our menu once the button is up.
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
@@ -337,6 +368,7 @@ open class EBWebView(
             isVerticalRead = false
             isReaderModeOn = false
             verticalLineAdvancePx = 0f
+            resetPageUserInteraction()
         }
     }
 
@@ -462,6 +494,14 @@ open class EBWebView(
         if (::jsWebInterface.isInitialized) jsWebInterface.endTranslationSession()
     }
 
+    /** Mint a per-document token for the injected blob_download_hook.js script. */
+    fun beginBlobDownloadSession(): String = jsWebInterface.beginBlobDownloadSession()
+
+    /** Invalidate the blob download hook token on navigation. */
+    fun endBlobDownloadSession() {
+        if (::jsWebInterface.isInitialized) jsWebInterface.endBlobDownloadSession()
+    }
+
     private fun setupJsWebInterface() {
         jsWebInterface = JsWebInterface(this, webViewCallback as? JsBrowserCallback)
         addJavascriptInterface(jsWebInterface, "androidApp")
@@ -520,7 +560,8 @@ open class EBWebView(
     }
 
     fun invokeUserScriptMenuCommand(fnId: String) {
-        evaluateJavascript("window.__einkbroGM && window.__einkbroGM.invokeMenu('$fnId');", null)
+        val quoted = org.json.JSONObject.quote(fnId)
+        evaluateJavascript("window.__einkbroGM && window.__einkbroGM.invokeMenu($quoted);", null)
     }
 
     fun openInNewTab(url: String) {
@@ -586,8 +627,26 @@ open class EBWebView(
 
     private fun initAlbum() {
         album.albumTitle = context!!.getString(R.string.app_name)
-        bookmarkManager.findFaviconBitmapBy(albumUrl)?.let {
-            setAlbumCover(it)
+        applyFaviconCover(albumUrl)
+    }
+
+    private fun applyFaviconCover(targetUrl: String, clearIfMissing: Boolean = false) {
+        val cached = bookmarkManager.getCachedFaviconBitmapBy(targetUrl)
+        if (cached != null) {
+            setAlbumCover(cached)
+            return
+        }
+        if (clearIfMissing) {
+            album.setAlbumCover(null)
+        }
+        if (bookmarkManager.hasFaviconFor(targetUrl)) {
+            val expectedHost = Uri.parse(targetUrl).host
+            coroutineScope.launch(Dispatchers.Main) {
+                val bitmap = bookmarkManager.findFaviconBitmapByAsync(targetUrl) ?: return@launch
+                if (!isWebViewDestroyed && (expectedHost == null || expectedHost == committedHost || expectedHost == pendingRequestedHost)) {
+                    setAlbumCover(bitmap)
+                }
+            }
         }
     }
 
@@ -619,10 +678,10 @@ open class EBWebView(
         }
 
         resetState()
+        if (url != ChatWebInterface.CHAT_PAGE_URL) detachAiPage()
+        currentPageUrl = url
 
-        bookmarkManager.findFaviconBitmapBy(url)?.let {
-            setAlbumCover(it)
-        }
+        applyFaviconCover(url)
 
         settings.javaScriptEnabled = isJavascriptEnabled(url)
         applyImagePolicy(url)
@@ -652,6 +711,8 @@ open class EBWebView(
             return
         }
 
+        if (processedUrl != ChatWebInterface.CHAT_PAGE_URL) detachAiPage()
+
         if (processedUrl == Constants.START_PAGE_URL) {
             BookmarkRenderer.loadStartPage(this)
             return
@@ -671,9 +732,7 @@ open class EBWebView(
 
         val strippedUrl = BrowserUnit.stripUrlQuery(processedUrl)
 
-        bookmarkManager.findFaviconBitmapBy(strippedUrl)?.let {
-            setAlbumCover(it)
-        }
+        applyFaviconCover(strippedUrl)
 
         settings.javaScriptEnabled = isJavascriptEnabled(url)
         applyImagePolicy(strippedUrl)
@@ -682,6 +741,7 @@ open class EBWebView(
         applyDesktopMode(url)
 
         val finalUrl = BrowserUnit.queryWrapper(context, strippedUrl)
+        currentPageUrl = finalUrl
         pendingRequestedHost = Uri.parse(finalUrl).host
         super.loadUrl(finalUrl, requestHeaders)
     }
@@ -722,8 +782,20 @@ open class EBWebView(
             chatWebInterface?.updateWebContent(webContent, webTitle, webUrl)
         }
 
+        chatWebInterface?.markOnChatPage(true)
         addJavascriptInterface(chatWebInterface!!, "AndroidInterface")
-        loadUrl("file:///android_asset/chat.html")
+        loadUrl(ChatWebInterface.CHAT_PAGE_URL)
+    }
+
+    /** Detaches the privileged AI chat bridge whenever leaving chat.html. */
+    fun detachAiPage() {
+        if (chatWebInterface != null || isAIPage) {
+            isAIPage = false
+            chatWebInterface?.markOnChatPage(false)
+            chatWebInterface?.disposeAgent()
+            chatWebInterface = null
+            removeJavascriptInterface("AndroidInterface")
+        }
     }
 
     fun runGptAction(gptActionInfo: ChatGPTActionInfo) {
@@ -773,7 +845,11 @@ open class EBWebView(
         redirectedFromHost = requested?.takeIf { it != host }
         committedHost = host
         verifiedCoverHost = null
-        album.setAlbumCover(host?.let { bookmarkManager.findFaviconBitmapBy(url) })
+        if (host != null) {
+            applyFaviconCover(url, clearIfMissing = true)
+        } else {
+            album.setAlbumCover(null)
+        }
     }
 
     /**
@@ -891,9 +967,15 @@ open class EBWebView(
 
     override fun destroy() {
         isWebViewDestroyed = true
+        readerHelper.destroy()
         userScriptBridgeJob.cancel()
         userScriptBridge?.clearTokens()
         chatWebInterface?.disposeAgent()
+        removeJavascriptInterface("androidApp")
+        removeJavascriptInterface("einkbroGM")
+        removeJavascriptInterface("einkbroStartPage")
+        removeJavascriptInterface("AndroidInterface")
+        webViewCallback = null
         stopLoading()
         onPause()
         clearHistory()
