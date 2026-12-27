@@ -115,16 +115,27 @@ class FaviconFetcher(
         Log.d(TAG, "stored icon for $host (${bitmap.width}x${bitmap.height}, ${bytes.size} bytes)")
     }
 
-    private suspend fun download(urls: List<String>): Bitmap? = withContext(Dispatchers.IO) {
+    internal suspend fun download(urls: List<String>, forShortcut: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
+        val maxEdge = if (forShortcut) WebAppDetector.ICON_SIZE else MAX_STORED_EDGE
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         for (url in urls) {
             val bytes = try {
-                if (url.startsWith("data:", ignoreCase = true)) decodeDataUri(url) else fetchBytes(url, "image/*", MAX_ICON_BYTES)
+                when {
+                    url.startsWith("data:", ignoreCase = true) -> decodeDataUri(url)
+                    // Manifest icons can be hosted on a third-party CDN. Do not send WebView cookies.
+                    forShortcut -> fetchBytes(Request.Builder().url(url).build(), deadline)
+                    else -> fetchBytes(request(url, "image/*"))
+                }
             } catch (e: Exception) {
                 Log.d(TAG, "favicon fetch failed: $url: ${e.message}")
                 null
             } ?: continue
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-            return@withContext shrink(bitmap)
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            options.inJustDecodeBounds = false
+            options.inSampleSize = (maxOf(options.outWidth, options.outHeight) / maxEdge).coerceAtLeast(1)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: continue
+            return@withContext shrink(bitmap, maxEdge)
         }
         Log.d(TAG, "no decodable icon among: $urls")
         null
@@ -146,16 +157,15 @@ class FaviconFetcher(
         null
     }
 
-    private fun fetchBytes(url: String, accept: String, limit: Long): ByteArray? =
-        client.newCall(request(url, accept)).execute().use { response ->
-            val body = response.body
-            if (!response.isSuccessful || body == null) return null
-            if (body.contentLength() > limit) return null
-            val source = body.source()
-            source.request(limit + 1)
-            if (source.buffer.size > limit) return null
-            source.buffer.readByteArray()
+    private fun fetchBytes(request: Request, deadline: Long? = null): ByteArray? {
+        val call = client.newCall(request)
+        if (deadline != null) call.timeout().deadlineNanoTime(deadline)
+        return call.execute().use { response ->
+            if (!response.isSuccessful || (response.body?.contentLength() ?: -1) > MAX_ICON_BYTES) return null
+            val body = response.peekBody(MAX_ICON_BYTES + 1)
+            if (body.contentLength() > MAX_ICON_BYTES) null else body.bytes()
         }
+    }
 
     private fun request(url: String, accept: String): Request {
         val builder = Request.Builder().url(url)
@@ -176,11 +186,10 @@ class FaviconFetcher(
         else Uri.decode(payload).toByteArray()
     }
 
-    /** Keeps stored icons small; list rows never draw them larger than this. */
-    private fun shrink(bitmap: Bitmap): Bitmap {
+    private fun shrink(bitmap: Bitmap, maxEdge: Int): Bitmap {
         val max = maxOf(bitmap.width, bitmap.height)
-        if (max <= MAX_STORED_EDGE) return bitmap
-        val scale = MAX_STORED_EDGE.toFloat() / max
+        if (max <= maxEdge) return bitmap
+        val scale = maxEdge.toFloat() / max
         return Bitmap.createScaledBitmap(
             bitmap,
             (bitmap.width * scale).toInt().coerceAtLeast(1),

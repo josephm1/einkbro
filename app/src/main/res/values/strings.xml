@@ -26,6 +26,7 @@
     <string name="menu_download">Downloads</string>
     <string name="menu_fav">Save as homepage</string>
     <string name="menu_sc">Shortcut on home screen</string>
+    <string name="install_web_app">Install web app</string>
 
     <string name="menu_share_link">Share link</string>
 

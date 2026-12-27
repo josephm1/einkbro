@@ -45,13 +45,18 @@ object FaviconCandidates {
      * every browser tries. SVG sources are skipped (BitmapFactory can't decode them).
      */
     fun orderedUrls(candidates: List<Candidate>, pageUrl: String): List<String> {
+        val fallback = pageUrl.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}${portSuffix(it)}/favicon.ico" }
+        return (orderedIcons(candidates) + listOfNotNull(fallback)).distinct()
+    }
+
+    internal fun orderedIcons(candidates: List<Candidate>, forShortcut: Boolean = false): List<String> {
         val decodable = candidates.filter { !isSvg(it) && isSupportedScheme(it.href) }
         val (touch, plain) = decodable.partition { isTouchIcon(it.rel) }
-        val ordered = plain.withIndex()
-            .sortedWith(compareBy({ abs(sizeOf(it.value) - PREFERRED_SIZE) }, { it.index }))
-            .map { it.value.href } + touch.map { it.href }
-        val fallback = pageUrl.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}${portSuffix(it)}/favicon.ico" }
-        return (ordered + listOfNotNull(fallback)).distinct()
+        val preferred = if (forShortcut) WebAppDetector.ICON_SIZE else PREFERRED_SIZE
+        return plain.sortedWith(compareBy(
+            { forShortcut && sizeOf(it) < preferred },
+            { abs(sizeOf(it) - preferred) },
+        )).map { it.href } + touch.map { it.href }
     }
 
     private fun isIconRel(rel: String): Boolean =

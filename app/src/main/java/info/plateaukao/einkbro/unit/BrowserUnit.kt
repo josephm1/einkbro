@@ -26,14 +26,11 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat.finishAffinity
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.launch
-import info.plateaukao.einkbro.R
 import info.plateaukao.einkbro.browser.Cookie
 import info.plateaukao.einkbro.database.RecordRepository
 import info.plateaukao.einkbro.preference.ConfigManager
 import info.plateaukao.einkbro.preference.CustomFontInfo
 import info.plateaukao.einkbro.util.Constants
-import info.plateaukao.einkbro.view.EBToast
 import info.plateaukao.einkbro.view.EBWebView
 import info.plateaukao.einkbro.view.dialog.ShortcutEditDialog
 import kotlinx.coroutines.CoroutineScope
@@ -334,29 +331,18 @@ object BrowserUnit : KoinComponent {
     fun createShortcut(activity: FragmentActivity, ebWebView: EBWebView) {
         val currentUrl = ebWebView.url ?: return
         val currentTitle = HelperUnit.secString(ebWebView.title)
-        val currentFavicon = ebWebView.favicon
         ebWebView.evaluateJsFile("webapp_manifest_probe.js", withPrefix = false) { raw ->
             if (activity.isFinishing || activity.isDestroyed) return@evaluateJsFile
             val probe = WebAppDetector.parseProbe(raw)
-            val dialog = ShortcutEditDialog(
-                activity,
-                currentTitle,
-                currentUrl,
-                currentFavicon,
-                {
-                    ViewUnit.hideKeyboard(activity)
-                    EBToast.show(activity, R.string.toast_edit_successful)
-                },
-                { ViewUnit.hideKeyboard(activity) },
-                initialIsWebApp = probe.metaCapable,
-            )
-            dialog.show()
-            if (!probe.metaCapable && probe.manifestUrl != null) {
-                activity.lifecycleScope.launch {
-                    if (WebAppDetector.isWebApp(probe)) {
-                        dialog.setDetectedWebApp(true)
-                    }
+            activity.lifecycleScope.launch {
+                val app = WebAppDetector.detect(probe, currentUrl)
+                val fetcher: FaviconFetcher by inject()
+                val icon = app?.icons?.takeIf { it.isNotEmpty() }?.let {
+                    fetcher.download(it, forShortcut = true)
                 }
+                if (activity.isFinishing || activity.isDestroyed || !ebWebView.isForeground) return@launch
+                if (ebWebView.url != currentUrl) return@launch
+                ShortcutEditDialog(activity, currentTitle, currentUrl, ebWebView.favicon, app, icon).show()
             }
         }
     }

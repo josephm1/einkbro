@@ -1,13 +1,12 @@
 package info.plateaukao.einkbro.unit
 
-import info.plateaukao.einkbro.browser.UserScriptBridge
 import info.plateaukao.einkbro.data.remote.SharedHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
 /**
@@ -15,8 +14,9 @@ import java.util.concurrent.TimeUnit
  * via legacy mobile web-app meta tags or a Web App Manifest with a standalone display mode.
  */
 object WebAppDetector {
+    const val ICON_SIZE = 192
     private const val TIMEOUT_SECONDS = 2L
-    private const val MAX_MANIFEST_BYTES = 128 * 1024
+    private const val MAX_MANIFEST_BYTES = 128L * 1024
     private val STANDALONE_DISPLAY_MODES = setOf("standalone", "fullscreen", "minimal-ui")
 
     data class ProbeResult(
@@ -38,54 +38,75 @@ object WebAppDetector {
         }
     }
 
-    fun isStandaloneManifest(manifestJson: String): Boolean {
-        return try {
-            val display = JSONObject(manifestJson).optString("display", "").trim().lowercase()
-            display in STANDALONE_DISPLAY_MODES
-        } catch (_: Exception) {
-            false
-        }
-    }
+    data class WebApp(
+        val name: String? = null,
+        val startUrl: String? = null,
+        val icons: List<String> = emptyList(),
+    )
 
-    suspend fun isWebApp(
+    suspend fun detect(
         probe: ProbeResult,
-        baseClient: OkHttpClient = SharedHttpClient.default,
-    ): Boolean {
-        if (probe.metaCapable) return true
-        val manifestUrl = probe.manifestUrl ?: return false
-        if (!UserScriptBridge.isWebUrl(manifestUrl)) return false
+        pageUrl: String,
+    ): WebApp? {
+        val fallback = if (probe.metaCapable) WebApp() else null
+        val page = pageUrl.toHttpUrlOrNull() ?: return null
+        val manifest = probe.manifestUrl?.toHttpUrlOrNull() ?: return fallback
+        if (!manifest.isSafeFor(page)) return fallback
 
         return withContext(Dispatchers.IO) {
             try {
-                val client = baseClient.newBuilder()
-                    .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                val client = SharedHttpClient.default.newBuilder()
+                    .callTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .followSslRedirects(false)
                     .build()
-                val req = Request.Builder()
-                    .url(manifestUrl)
-                    .header("Accept", "application/manifest+json, application/json;q=0.9, */*;q=0.1")
+                val request = Request.Builder().url(manifest)
+                    .header("Accept", "application/manifest+json, application/json")
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext false
-                    val body = resp.body ?: return@withContext false
-                    if (body.contentLength() > MAX_MANIFEST_BYTES) return@withContext false
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(4096)
-                    var total = 0
-                    body.byteStream().use { input ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            total += n
-                            if (total > MAX_MANIFEST_BYTES) return@withContext false
-                            out.write(buf, 0, n)
-                        }
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful || (response.body?.contentLength() ?: -1) > MAX_MANIFEST_BYTES) {
+                        return@withContext fallback
                     }
-                    isStandaloneManifest(out.toString(Charsets.UTF_8.name()))
+                    val body = response.peekBody(MAX_MANIFEST_BYTES + 1)
+                    if (body.contentLength() > MAX_MANIFEST_BYTES) return@withContext fallback
+                    val json = JSONObject(body.string())
+                    if (!probe.metaCapable && json.optString("display").trim().lowercase() !in STANDALONE_DISPLAY_MODES) {
+                        return@withContext null
+                    }
+                    parseApp(json, response.request.url, page)
                 }
             } catch (_: Exception) {
-                false
+                fallback
             }
         }
+    }
+
+    private fun HttpUrl.isSafeFor(page: HttpUrl) =
+        username.isEmpty() && password.isEmpty() && (isHttps || !page.isHttps)
+
+    private fun parseApp(json: JSONObject, manifest: HttpUrl, page: HttpUrl): WebApp {
+        fun JSONObject.text(key: String) = (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+        val start = json.text("start_url")?.let(manifest::resolve)?.takeIf {
+            it.isSafeFor(page) && it.scheme == page.scheme && it.host == page.host && it.port == page.port
+        }
+        val icons = json.optJSONArray("icons")
+        val candidates = buildList {
+            if (icons == null) return@buildList
+            for (i in 0 until icons.length()) {
+                val icon = icons.optJSONObject(i) ?: continue
+                val src = icon.text("src")?.let(manifest::resolve) ?: continue
+                if (!src.isSafeFor(page)) continue
+                val purpose = icon.text("purpose")?.split(' ') ?: listOf("any")
+                if ("any" !in purpose && "maskable" !in purpose) continue
+                add(FaviconCandidates.Candidate(
+                    src.toString(), sizes = icon.optString("sizes"), type = icon.optString("type")
+                ))
+            }
+        }
+        return WebApp(
+            json.text("short_name") ?: json.text("name"),
+            start?.toString(),
+            FaviconCandidates.orderedIcons(candidates, forShortcut = true).distinct().take(3),
+        )
     }
 }

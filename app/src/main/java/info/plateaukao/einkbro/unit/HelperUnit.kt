@@ -177,40 +177,39 @@ object HelperUnit {
     @JvmStatic
     fun createShortcut(
         context: Context,
-        title: String?,
-        url: String?,
+        title: String,
+        url: String,
         bitmap: Bitmap?,
-        isWebApp: Boolean = false,
-    ) {
-        val url = url ?: return
+        isWebApp: Boolean,
+    ): Boolean {
         val uri = Uri.parse(url)
-        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) return
-        val label = title?.takeIf { it.isNotBlank() } ?: uri.host!!
-        try {
+        if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) return false
+        val label = title.takeIf { it.isNotBlank() } ?: uri.host!!
+        return try {
             val intent = buildShortcutIntent(context, uri, label, isWebApp)
 
             val shortcutManager =
-                context.getSystemService(ShortcutManager::class.java) ?: return
-            var icon: Icon = if (bitmap != null) {
+                context.getSystemService(ShortcutManager::class.java) ?: return false
+            val icon = if (bitmap != null) {
                 Icon.createWithBitmap(bitmap)
             } else {
                 Icon.createWithResource(context, R.drawable.qc_bookmarks)
             }
 
-            if (shortcutManager.isRequestPinShortcutSupported) {
-                val shortcutId = if (isWebApp) "webapp:$uri" else uri.toString()
-                val pinShortcutInfo = ShortcutInfo.Builder(context, shortcutId)
-                    .setShortLabel(label)
-                    .setLongLabel(label)
-                    .setIcon(icon)
-                    .setIntent(intent)
-                    .build()
-                shortcutManager.requestPinShortcut(pinShortcutInfo, null)
+            val shortcutId = if (isWebApp) "webapp:$uri" else uri.toString()
+            val shortcut = ShortcutInfo.Builder(context, shortcutId)
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(icon)
+                .setIntent(intent)
+                .build()
+            if (shortcutManager.pinnedShortcuts.any { it.id == shortcutId }) {
+                shortcutManager.updateShortcuts(listOf(shortcut))
             } else {
-                println("failed_to_add")
+                shortcutManager.isRequestPinShortcutSupported && shortcutManager.requestPinShortcut(shortcut, null)
             }
-        } catch (e: Exception) {
-            println("failed_to_add")
+        } catch (_: Exception) {
+            false
         }
     }
 
